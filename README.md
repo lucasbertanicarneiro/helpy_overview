@@ -1,131 +1,110 @@
-# Helpy — Assistente Acadêmico com IA
+# Helpy: Assistente de Estudos com IA
 
-Extensão para navegador que analisa questões de múltipla escolha em plataformas EAD utilizando inteligência artificial, sugerindo a alternativa mais provável com explicação, nível de confiança e análise de cada alternativa.
+Assistente para navegador que lê questões de múltipla escolha em plataformas EAD e usa modelos de linguagem para explicar o conceito cobrado, dar uma dica de raciocínio e analisar cada alternativa.
 
-> ⚠️ Repositório privado. O código-fonte está disponível mediante solicitação para fins de avaliação técnica.
+Projeto pessoal, criado para resolver uma necessidade minha na faculdade: disciplinas fora da minha área (biologia, português etc.) com centenas de questões por semestre. Este repositório documenta a arquitetura e as decisões técnicas; o código-fonte é privado e pode ser apresentado em uma conversa técnica.
 
 ---
 
 ## Visão Geral
 
-O Helpy é composto por três partes:
+O Helpy tem duas partes:
 
-- **Script (client):** userscript Tampermonkey que roda no navegador, detecta questões no DOM do AVA, extrai conteúdo (texto, imagens, fórmulas) e exibe a análise na interface.
-- **Backend (API):** servidor Node.js hospedado na Vercel que autentica usuários, roteia requisições para provedores de IA e gerencia licenças.
-- **Infraestrutura:** Supabase (banco de dados + RLS), Stripe (pagamentos), Resend (e-mails transacionais).
+- **Client:** userscript (Tampermonkey) que detecta a questão no DOM da página, extrai enunciado, alternativas, fórmulas e imagens e exibe a análise numa janela sobreposta.
+- **Backend:** API serverless em Node.js (Vercel) que autentica o usuário, escolhe o modelo, adapta a requisição para cada provedor de IA e devolve uma resposta estruturada.
 
 ---
 
 ## Arquitetura
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         NAVEGADOR                               │
-│                                                                 │
-│  ┌──────────────┐    ┌──────────────┐    ┌──────────────────┐  │
-│  │  Detecção de │───▶│  Extração de │───▶│  Exibição da     │  │
-│  │  questão DOM │    │  conteúdo    │    │  análise (bubble) │  │
-│  └──────────────┘    └──────┬───────┘    └──────────────────┘  │
-│                             │                                   │
-│         Tampermonkey        │  GM_xmlhttpRequest                │
-└─────────────────────────────┼───────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                          NAVEGADOR                           │
+│                                                              │
+│  ┌──────────────┐    ┌──────────────┐    ┌───────────────┐   │
+│  │  Detecção da │───▶│  Extração de │───▶│  Exibição da  │   │
+│  │  questão DOM │    │  conteúdo    │    │  análise      │   │
+│  └──────────────┘    └──────┬───────┘    └───────────────┘   │
+│                             │                                │
+│         Tampermonkey        │  GM_xmlhttpRequest             │
+└─────────────────────────────┼────────────────────────────────┘
                               │
                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     BACKEND (Vercel)                             │
-│                                                                 │
-│  ┌────────────┐  ┌────────────┐  ┌────────────┐               │
-│  │ /validate  │  │   /ai      │  │  /webhook  │               │
-│  │ JWT auth   │  │  proxy IA  │  │  Stripe    │               │
-│  └─────┬──────┘  └─────┬──────┘  └─────┬──────┘               │
-│        │               │               │                       │
-│        │    ┌───────────┴────────┐      │                      │
-│        │    │   Load Balancer    │      │                      │
-│        │    │  (pool de chaves)  │      │                      │
-│        │    └─┬──────┬─────┬────┘      │                      │
-│        │      │      │     │           │                       │
-│        │      ▼      ▼     ▼           │                      │
-│        │    Groq  OpenAI  Gemini       │                      │
-│        │           Anthropic           │                      │
-│        │                               │                      │
-└────────┼───────────────────────────────┼──────────────────────┘
-         │                               │
-         ▼                               ▼
-┌─────────────────┐           ┌─────────────────┐
-│    Supabase     │           │     Stripe      │
-│                 │           │                 │
-│  • licenses    │           │  • checkout     │
-│  • user_keys   │           │  • webhooks     │
-│  • usage_logs  │           │                 │
-└─────────────────┘           └─────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                      BACKEND (Vercel)                        │
+│                                                              │
+│   ┌────────────┐   ┌────────────────┐   ┌────────────────┐   │
+│   │ /validate  │   │      /ai       │   │     /keys      │   │
+│   │ auth (JWT) │   │  proxy de IA   │   │ chaves do user │   │
+│   └─────┬──────┘   └───────┬────────┘   └───────┬────────┘   │
+│         │                  │                    │            │
+│         │      ┌───────────┴───────────┐        │            │
+│         │      │ roteamento + retry    │        │            │
+│         │      └─┬──────┬──────┬──────┬┘        │            │
+│         │        ▼      ▼      ▼      ▼         │            │
+│         │      Groq  OpenAI Anthropic Gemini    │            │
+└─────────┼───────────────────────────────────────┼────────────┘
+          │                                       │
+          ▼                                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│               Supabase (PostgreSQL + RLS)                    │
+│               usuários · chaves de API · logs de uso         │
+└──────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
 ## Stack
 
-| Camada | Tecnologia | Justificativa |
-|--------|-----------|---------------|
-| Client | JavaScript (Tampermonkey) | Acesso direto ao DOM do AVA sem dependências externas |
-| Backend | Node.js (Vercel Functions) | Serverless, cold start rápido, integração nativa com GitHub |
-| Banco de dados | Supabase (PostgreSQL) | RLS nativo, API REST automática, auth integrado |
-| Provedores de IA | Groq, OpenAI, Anthropic, Gemini | Redundância entre provedores, fallback automático |
-| Pagamento | Stripe | Webhooks confiáveis, checkout pronto, sem gerenciar cartões |
-| E-mail | Resend | API simples, templates em HTML, boa entregabilidade |
-| Hosting | Vercel | Deploy automático via Git, edge functions, domínio customizado |
-| Landing page | Framer | Prototipação rápida, sem código, deploy instantâneo |
+| Camada | Tecnologia | Por quê |
+|--------|-----------|---------|
+| Client | JavaScript (Tampermonkey) | Acesso direto ao DOM da página, sem instalar extensão própria |
+| Backend | Node.js (Vercel Functions) | Serverless, deploy automático a partir do Git |
+| Banco de dados | Supabase (PostgreSQL) | Row Level Security nativo e API pronta |
+| IA | Groq, OpenAI, Anthropic, Gemini | Modelos diferentes por tipo de questão e redundância entre provedores |
 
 ---
 
 ## Decisões Técnicas
 
-### Autenticação: JWT com refresh automático
+### Roteamento de modelos por tipo de conteúdo
 
-O fluxo de autenticação funciona em duas etapas. O usuário insere a chave de licença, o endpoint `/validate` verifica no banco e retorna um token JWT com validade de 2 horas. Todas as requisições subsequentes usam esse token via Bearer auth. Quando o token expira, o script renova automaticamente chamando `/validate` novamente sem interação do usuário.
+O client lê o breadcrumb da página para identificar a disciplina e verifica se a questão tem imagens:
 
-**Por que JWT e não session?** O backend é serverless (Vercel Functions) — não há servidor persistente para manter sessões em memória. JWT é stateless e se encaixa perfeitamente nesse modelo.
+- **Exatas** (cálculo, álgebra, estatística): Qwen 3 32B, um modelo de raciocínio, com Chain of Thought.
+- **Questões com imagem:** Llama 4 Scout, modelo multimodal com visão.
+- **Demais:** Llama 3.3 70B, rápido e bom em texto.
 
-### Load Balancer: usage-based com cooldown
+O backend converte as mensagens para o formato de cada provedor (estilo OpenAI para Groq/OpenAI, blocos `image`/`source` para Anthropic, `inlineData` para Gemini) e injeta o system prompt adequado (genérico ou matemático).
 
-O sistema mantém um pool de até 20 chaves Groq. Cada chave rastreia o número de requests na janela atual, o timestamp do último uso e o status de cooldown. A seleção prioriza a chave com menor uso na janela. Em caso de empate, escolhe a que foi usada há mais tempo.
+### Resposta estruturada
 
-Quando uma chave recebe 429 (rate limit), entra em cooldown de 2 minutos. Após 10 erros consecutivos, o cooldown sobe para 10 minutos. O sistema tenta até 3 chaves diferentes antes de retornar erro ao cliente.
+O modelo responde em JSON com campos fixos: conceito cobrado, dica, explicação, nível de confiança e análise de cada alternativa. Quando o modelo não devolve um JSON válido, um parser de fallback com regex recupera os campos, para a interface nunca quebrar.
 
-**Por que não round-robin simples?** Round-robin distribui igualmente, mas não considera que algumas chaves podem ter sido usadas por outros processos. O modelo usage-based adapta em tempo real ao uso efetivo de cada chave.
+### Autenticação: JWT stateless
 
-### Criptografia: AES-256-GCM para chaves de API dos usuários
+O usuário se autentica em `/validate`, que devolve um token assinado (HMAC-SHA256) com validade de 2 horas. O client renova o token automaticamente quando ele expira.
 
-Usuários podem conectar suas próprias chaves de OpenAI, Anthropic ou Gemini. Essas chaves são criptografadas com AES-256-GCM no servidor antes de serem armazenadas no banco. Cada chave tem seu próprio IV e auth tag. A chave mestra de criptografia fica exclusivamente em variável de ambiente no Vercel — nunca no código ou no banco.
+**Por que JWT e não sessão?** Funções serverless não mantêm estado entre chamadas, então não há onde guardar sessão em memória. Um token assinado resolve isso sem consultar o banco a cada requisição.
 
-**Por que GCM e não CBC?** GCM oferece autenticação integrada (AEAD), o que garante que os dados não foram alterados. CBC requer HMAC separado para garantir integridade, adicionando complexidade sem benefício.
+### Resiliência a rate limit
 
-### Roteamento de IA: detecção automática por disciplina
+Quando um provedor responde 429 (rate limit), a chave entra em cooldown e o backend tenta novamente com outra rota antes de devolver erro. Erros internos dos provedores são tratados no servidor e nunca chegam crus ao usuário.
 
-O script lê o breadcrumb da página do AVA para identificar a disciplina. Se detecta termos relacionados a matemática (cálculo, álgebra, estatística), roteia para o Qwen 3 32B com Chain of Thought. Se a questão contém imagens, usa Llama 4 Scout com visão computacional. Demais questões vão para o Llama 3.3 70B.
+### Criptografia: AES-256-GCM para chaves de API
 
-O backend normaliza as mensagens para o formato nativo de cada provedor (OpenAI-style para Groq/OpenAI, blocos image/source para Anthropic, inlineData para Gemini) e injeta o system prompt adequado (genérico ou matemático).
+O usuário pode conectar a própria chave de OpenAI, Anthropic ou Gemini. Essas chaves são criptografadas com AES-256-GCM antes de ir para o banco, com IV e auth tag próprios. A chave mestra fica só em variável de ambiente.
 
-### Rate Limiting: dupla camada
+**Por que GCM e não CBC?** GCM já garante integridade (AEAD); CBC precisaria de um HMAC separado.
 
-- **Por IP no `/validate`:** máximo 10 tentativas em 2 minutos, bloqueio de 15 minutos após exceder (proteção contra brute force na chave de licença).
-- **Por licença no `/ai`:** máximo 120 requisições a cada 24 horas, com janela deslizante e bloqueio temporário de 4 horas ao atingir o limite.
+### Rate limiting em duas camadas
 
-### Banco de dados: Row Level Security
+- **Por IP no `/validate`:** limita tentativas de autenticação e bloqueia temporariamente após o limite.
+- **Por usuário no `/ai`:** limite diário de requisições com janela deslizante.
 
-Todas as tabelas (licenses, user_keys, usage_logs) têm RLS ativado com política de negação total para o role `anon`. Apenas o `service_role` (usado pelo backend) consegue acessar os dados. Isso garante que mesmo que as credenciais do Supabase vazem, não há acesso direto aos dados via API pública.
+### Banco com Row Level Security
 
----
-
-## Modelos de IA
-
-| Modelo | Provedor | Uso | Contexto |
-|--------|----------|-----|----------|
-| Llama 3.3 70B | Groq | Questões de texto (humanas, biológicas, etc.) | Modelo padrão — rápido e preciso para múltipla escolha |
-| Qwen 3 32B | Groq | Questões de matemática e exatas | Reasoning model com Chain of Thought para resolução passo a passo |
-| Llama 4 Scout 17B | Groq | Questões com imagens | Modelo multimodal com suporte a visão computacional |
-| GPT-4o | OpenAI | Alternativo (BYO key) | Usuário conecta sua própria chave |
-| Claude Sonnet 4 | Anthropic | Alternativo (BYO key) | Usuário conecta sua própria chave |
-| Gemini 2.5 Flash | Google | Alternativo (BYO key) | Usuário conecta sua própria chave |
+Todas as tabelas têm RLS com negação total para o papel `anon`. Só o backend, com `service_role`, acessa os dados.
 
 ---
 
@@ -135,32 +114,27 @@ Todas as tabelas (licenses, user_keys, usage_logs) têm RLS ativado com polític
 Questão detectada no DOM
         │
         ├─ Extrai enunciado (texto + MathJax/LaTeX)
-        ├─ Extrai alternativas (radio buttons + labels)
-        └─ Extrai imagens (> 80px, bypass CORS via GM_xmlhttpRequest)
+        ├─ Extrai alternativas
+        └─ Extrai imagens relevantes
                 │
                 ▼
-        Classifica disciplina (breadcrumb do AVA)
+        Classifica a disciplina
                 │
         ┌───────┼───────┐
-        │       │       │
         ▼       ▼       ▼
      Exatas   Imagem   Texto
-        │       │       │
-   Qwen 3    Llama 4  Llama 3.3
-   + CoT     Vision   
-        │       │       │
+     Qwen 3   Llama 4  Llama 3.3
+     + CoT    Vision
         └───────┼───────┘
+                ▼
+        Backend adapta a requisição ao provedor
                 │
                 ▼
-        Backend normaliza mensagens
-        por provedor e injeta system prompt
+        Resposta em JSON (com fallback de parsing)
                 │
                 ▼
-        Resposta parseada (JSON ou regex fallback)
-                │
-                ▼
-        Exibição: conceito, dica, resposta,
-        confiança, explicação, análise dos erros
+        Exibição: conceito, dica, explicação,
+        confiança e análise das alternativas
 ```
 
 ---
@@ -169,69 +143,28 @@ Questão detectada no DOM
 
 | Camada | Medida |
 |--------|--------|
-| Autenticação | JWT com expiração de 2h + refresh automático |
-| Chaves de API | AES-256-GCM, IV e auth tag por chave, chave mestra em env var |
-| Rate limiting | Dupla camada: por IP (brute force) + por licença (uso diário) |
-| Banco de dados | RLS com deny-all para anon, apenas service_role acessa |
-| Comunicação | HTTPS em todas as chamadas, Bearer token em requests autenticados |
-| Anti-replay | Webhooks Stripe verificados com HMAC-SHA256 + tolerância de 5 min |
-| Sanitização | XSS prevention no client (escape de HTML em conteúdo da IA) |
-| Payload | Limite de 5MB por request, máximo 5 imagens por questão |
-| Erros | Sanitização de erros dos provedores — mensagens internas nunca vazam para o cliente |
-| IP | Armazenado como hash SHA-256 truncado (16 chars) — nunca em texto puro |
+| Autenticação | JWT com expiração de 2h e renovação automática |
+| Chaves de API | AES-256-GCM, chave mestra em variável de ambiente |
+| Rate limiting | Por IP (autenticação) e por usuário (uso diário) |
+| Banco de dados | RLS com negação total para acesso anônimo |
+| Client | Escape de HTML no conteúdo vindo da IA (prevenção de XSS) |
+| Payload | Limite de 5 MB por requisição e de 5 imagens por questão |
+| Privacidade | IP guardado apenas como hash SHA-256 truncado |
 
 ---
 
-## Fluxo de Pagamento
+## O que aprendi
 
-```
-Cliente paga via Stripe Checkout
-        │
-        ▼
-Stripe envia webhook (checkout.session.completed)
-        │
-        ▼
-Backend verifica assinatura HMAC-SHA256
-        │
-        ▼
-Gera chave HELPY-XXXX-XXXX-XXXX (única)
-        │
-        ▼
-Insere licença no Supabase (status: active, 182 dias)
-        │
-        ▼
-Envia e-mail via Resend com chave + link de instalação
-        │
-        ▼
-Cliente clica no link → Tampermonkey intercepta → script instalado
-```
-
----
-
-## Screenshots
-
-> As imagens abaixo são mockups representativos da interface do produto.
-
-### Questão com resposta sugerida
-![Mockup da questão com bubble do Helpy](./assets/mockup-question.png)
-
-### Modal de licença
-![Modal de ativação](./assets/mockup-license.png)
-
-### Configurações de provedor
-![Configurações](./assets/mockup-settings.png)
-
----
-
-## Status
-
-🟡 Em desenvolvimento — MVP funcional, landing page em construção, ainda não distribuído publicamente.
+- **Escolher o modelo certo para cada tarefa.** Um modelo só não resolvia tudo: o de texto errava contas, e o de raciocínio era lento demais para questões simples. Rotear por tipo de questão melhorou a qualidade e o tempo de resposta.
+- **Saída estruturada exige plano B.** Pedir JSON ao modelo funciona na maioria das vezes, mas não sempre. O parser de fallback foi o que deixou a ferramenta confiável no uso diário.
+- **Cada provedor tem seu formato.** Integrar quatro APIs me fez criar uma camada de normalização, em vez de espalhar `if` pelo código.
+- **Serverless muda a forma de pensar autenticação.** Sem estado entre chamadas, precisei de tokens assinados e de cuidado com limites de uso.
+- **Segurança desde o início.** Guardar chaves de API de usuários me obrigou a estudar criptografia autenticada, RLS e rate limiting na prática.
+- **Prompt é design de produto.** A ordem das informações na resposta (conceito, dica, explicação) muda como a pessoa usa a ferramenta, e eu ajustei isso várias vezes conforme o uso.
 
 ---
 
 ## Contato
 
 **Lucas Bertani Carneiro**
-lucasbertanicarneiro@gmail.com
-
-> Código-fonte disponível mediante solicitação para recrutadores e avaliação técnica.
+lucasbertanicarneiro@gmail.com · [LinkedIn](https://linkedin.com/in/lucas-bertani-carneiro)
